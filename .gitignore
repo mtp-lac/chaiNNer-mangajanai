@@ -1,0 +1,42 @@
+# Python bytecode, test caches, and coverage
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Virtual environments and build output
+.venv/
+venv/
+.env/
+build/
+dist/
+*.egg-info/
+
+# Local configuration and tool state
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+.mimosa/
+.zcode/
+.DS_Store
+Thumbs.db
+
+# External inference libraries, model weights, and generated engines
+*.dll
+*.so
+*.so.*
+*.dylib
+*.exe
+*.onnx
+*.onnx.data
+*.pth
+*.pt
+*.safetensors
+*.engine
+*.plan
