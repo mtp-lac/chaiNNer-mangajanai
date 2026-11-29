@@ -46,15 +46,15 @@ if processing_group is not None:
             MangaJaNaiKernelModeDropdown(include_default=True)
             .with_id(4)
             .with_docs(
-                "Auto prefers MangaJaNai's native custom CUDA kernels (instant load, no "
-                "TensorRT engine build) and falls back to TensorRT when needed. "
-                "'Native Kernels Only' fails immediately if native kernels cannot run the model."
+                "Auto lets libaji select native kernels or a backend engine and handle any "
+                "required compilation or cache reuse. 'Native Kernels Only' checks that "
+                "libaji activated native kernels after loading finishes."
             ),
             MangaJaNaiTilePresetDropdown()
             .with_id(5)
             .with_docs(
-                "Tile size in input pixels. Native transformer kernels such as HAT-L "
-                "require tile dimensions to be multiples of 16 (512 px default)."
+                "Tile size in input pixels. The configured dimensions are passed directly "
+                "to libaji, which decides whether native kernels can use them (512 px default)."
             ),
             if_enum_group(5, -1)(
                 NumberInput(

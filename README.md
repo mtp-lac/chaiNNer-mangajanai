@@ -9,13 +9,14 @@ A custom [chaiNNer](https://github.com/chaiNNer-org/chaiNNer) package (`chaiNNer
   - **Upscale Image** holds all execution configuration (`Backend`, `Kernel Mode`, `Tile Size` / custom `Tile Width` & `Tile Height`, `Overlap`, `Even Tiles`, `Separate Alpha`).
 - **Native Custom CUDA / TensorRT Kernels (`src/native/*`)**:
   - Automatically lowers supported 3-channel dynamic-shape ONNX models — including **`IllustrationJaNai_V3_detail` (HAT-L 4x bf16)**, DAT / DAT2, FDAT, ESRGAN, SPAN, SPANF3, and Compact — directly onto MangaJaNai's fused Tensor Core CUDA kernels (`tfm` + `gconv`) on NVIDIA Ampere / Ada / Blackwell GPUs (SM 8.0+).
-  - Skips multi-minute `trtexec` engine builds for supported architectures while keeping full control via **Kernel Mode** (`Auto`, `Native Kernels Only`, `TensorRT Engine Only`).
+  - `libaji` owns kernel selection, compilation, and cache reuse. The node passes load options to the library and waits for its result; the optional **Probe Native Kernel** diagnostic does not gate execution. **Kernel Mode** selects `Auto`, `Native Kernels Only` (checked after loading), or `TensorRT Engine Only`.
 - **Multi-Backend Support**:
   - `Auto` (matches `MangaJaNaiCLI` policy: tries TensorRT-RTX on supported consumer RTX/GTX GPUs, then TensorRT, DirectML, Vulkan)
   - `TensorRT-RTX` (`AJI_IMG_TENSORRT_RTX`)
   - `TensorRT` (`AJI_IMG_TENSORRT`)
   - `DirectML` (`AJI_IMG_DIRECTML`, Windows)
   - `Vulkan` (`AJI_IMG_VULKAN`)
+- **Error Details in chaiNNer**: Failed context creation, model loading/building, and inference include the library's primary error and up to 16 recent warning/error callback messages in the node exception. If the library references a `.build.log` inside the configured engine cache, the error also includes its last 32 lines (reading at most 8 KiB). The diagnostic Probe node returns these details in its unsupported reason. Warnings alone do not fail successful operations.
 - **Zero Extra Python Dependencies**: Uses pure Python (`ctypes` + `numpy`) and a built-in streaming protobuf inspector for ONNX weight precision, architecture, scale, and shape checks.
 - **Zero Frontend Patch Required**: Uses chaiNNer's existing `OnnxModel { subType: "MangaJaNai" }` Navi type and `convenientUpscaleOnnx`, keeping type checking and static output dimension inference working out of the box.
 
@@ -61,7 +62,7 @@ Options:
 1. Use an NVIDIA RTX 30 / 40 / 50 series GPU (**SM 8.0+** — required for `bf16` and MangaJaNai's native HAT-L kernels).
 2. Load `IllustrationJaNai_V3_detail.onnx` in **Load Model** (it immediately displays `HAT`, `RGB🠚RGB`, `BF16`, `Dynamic`, and `Native Kernel` tags).
 3. On **Upscale Image**, set **Backend** to `Auto`, `TensorRT`, or `TensorRT-RTX`, and set **Kernel Mode** to `Auto (Prefer Native Kernels)` or `Native Kernels Only`.
-4. Keep **Tile Size** as a multiple of 16 (`512` default; HAT-L native kernels require `tile_w % 16 == 0` and `tile_h % 16 == 0`) and **Overlap** at `128` to avoid screentone/texture seams.
+4. Choose a tile size appropriate for the model (512 px default). The configured tile dimensions are passed directly to `libaji`, which decides whether native kernels can use them; **Even Tiles** can request 16-pixel tile splitting when needed.
 5. Optionally run **Probe Native Kernel** first to verify native lowering and inspect weight/activation VRAM usage before upscaling.
 
 ## Development & Tests

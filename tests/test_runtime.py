@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from chaiNNer_mangajanai._aji_bindings import AjiBackend
+from chaiNNer_mangajanai._aji_bindings import AjiBackend, AjiStatus
 from chaiNNer_mangajanai._runtime import (
     AjiError,
     AjiNativeKernelError,
@@ -78,15 +78,27 @@ def test_native_hat_l_kernel_selection_and_env_isolation(
         model_path,
         backend_choice=BackendChoice.TENSORRT_RTX,
         kernel_mode=KernelMode.AUTO,
-        tile_w=510,
+        tile_w=512,
         tile_h=512,
         overlap=128,
     )
     assert m_native.metadata.using_native_kernels is True
     assert "HAT-L" in m_native.metadata.native_description
-    assert m_native.metadata.tile_w == 496
+    assert m_native.metadata.tile_w == 512
     assert m_native.metadata.tile_h == 512
     assert os.environ.get("AJI_NATIVE") == "custom_prev"
+
+    m_auto_fallback = mgr.load_model(
+        model_path,
+        backend_choice=BackendChoice.TENSORRT_RTX,
+        kernel_mode=KernelMode.AUTO,
+        tile_w=510,
+        tile_h=512,
+        overlap=128,
+    )
+    assert m_auto_fallback.metadata.using_native_kernels is False
+    assert raw.load_calls[-1]["tile_w"] == 510
+    assert raw.load_calls[-1]["env_native"] is True
 
     m_trt = mgr.load_model(
         model_path,
@@ -103,26 +115,180 @@ def test_native_hat_l_kernel_selection_and_env_isolation(
     assert raw.destroyed_before_models_released is False
 
 
-def test_native_only_rejects_unsupported_model_and_directml(tmp_path: Path) -> None:
+@pytest.mark.parametrize("include_optional_symbols", [False, True])
+def test_native_only_rejects_libaji_fallback_and_releases_model(
+    tmp_path: Path, include_optional_symbols: bool,
+) -> None:
     unsupported = write_onnx_file(tmp_path / "UnknownArch.onnx", in_channels=3, height=None, width=None)
-    supported = write_onnx_file(tmp_path / "IllustrationJaNai_V3_detail.onnx", in_channels=3, height=None, width=None)
-
-    lib, _ = make_fake_library(native_supported_models={"IllustrationJaNai_V3_detail"})
+    lib, raw = make_fake_library(
+        native_supported_models=set(), include_optional_symbols=include_optional_symbols,
+    )
     mgr = RuntimeManager(library_loader=lambda _d: lib)
 
-    with pytest.raises(AjiNativeKernelError, match="not a supported native architecture"):
-        mgr.load_model(
-            unsupported,
-            backend_choice=BackendChoice.TENSORRT,
-            kernel_mode=KernelMode.NATIVE_ONLY,
-        )
+    for backend in (BackendChoice.TENSORRT, BackendChoice.DIRECTML):
+        with pytest.raises(AjiNativeKernelError, match="were not activated"):
+            mgr.load_model(
+                unsupported, backend_choice=backend, kernel_mode=KernelMode.NATIVE_ONLY,
+            )
+        assert len(raw.models) == 0
 
-    with pytest.raises(AjiNativeKernelError, match="DirectML"):
+    assert len(raw.load_calls) == 2
+    mgr.shutdown_all()
+    assert raw.destroyed_before_models_released is False
+
+
+@pytest.mark.parametrize("kernel_mode", [KernelMode.AUTO, KernelMode.NATIVE_ONLY])
+@pytest.mark.parametrize("include_optional_symbols", [False, True])
+def test_native_compilation_is_delegated_to_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    kernel_mode: KernelMode, include_optional_symbols: bool,
+) -> None:
+    from api.node_context import Progress
+
+    model_path = write_onnx_file(tmp_path / "NewArchitecture.onnx", height=128, width=256)
+    lib, raw = make_fake_library(
+        devices_by_backend={
+            int(AjiBackend.TENSORRT): [FakeDevice(1, "Library-supported GPU", 8 << 30, 7, 5)],
+        },
+        include_optional_symbols=include_optional_symbols,
+        simulate_native_build=True,
+        simulate_async_polls=2,
+    )
+    mgr = RuntimeManager(library_loader=lambda _d: lib)
+
+    def unexpected_probe(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("A diagnostic probe must not gate model loading")
+
+    monkeypatch.setattr(mgr, "probe_native_kernel", unexpected_probe)
+    if include_optional_symbols:
+        monkeypatch.setattr(lib, "aji_img_native_probe", unexpected_probe)
+    # libaji may support models/devices that older host heuristics would reject.
+    monkeypatch.setattr(raw, "_can_run_native", lambda *_args: (True, "native CUDA"))
+    monkeypatch.setenv("AJI_NATIVE", "previous")
+
+    session = mgr.load_model(
+        model_path, backend_choice=BackendChoice.TENSORRT,
+        kernel_mode=kernel_mode, progress=Progress(),
+    )
+    assert len(raw.load_calls) == 1
+    assert raw.load_calls[0]["env_native"] is True
+    assert raw.load_calls[0]["async_build"] is True
+    assert raw.load_calls[0]["tile_w"] == 256
+    assert raw.load_calls[0]["tile_h"] == 128
+    assert next(iter(raw.models.values())).poll_count == 2
+    assert session.metadata.using_native_kernels is True
+    assert session.metadata.native_description == "compiled native CUDA"
+    assert os.environ["AJI_NATIVE"] == "previous"
+    output = session.upscale_array(np.zeros((8, 8, 3), dtype=np.float32))
+    assert output.shape == (32, 32, 3)
+
+    assert mgr.load_model(
+        model_path, backend_choice=BackendChoice.TENSORRT,
+        kernel_mode=kernel_mode, progress=Progress(),
+    ) is session
+    assert len(raw.load_calls) == 1
+    mgr.shutdown_all()
+    assert not raw.models
+    assert raw.destroyed_before_models_released is False
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_libaji_build_failure_releases_model_and_allows_retry(
+    tmp_path: Path, native: bool,
+) -> None:
+    from api.node_context import Progress
+
+    model_path = write_onnx_file(tmp_path / "BuildFailure.onnx")
+    lib, raw = make_fake_library(
+        native_supported_models={"BuildFailure"} if native else set(),
+        simulate_native_build=True, simulate_async_fail=True,
+    )
+    mgr = RuntimeManager(library_loader=lambda _d: lib)
+    kernel_mode = KernelMode.NATIVE_ONLY if native else KernelMode.AUTO
+    detail = "native kernel compilation" if native else "trtexec build"
+    with pytest.raises(AjiError, match=f"Model build failed.*simulated {detail} failure"):
         mgr.load_model(
-            supported,
-            backend_choice=BackendChoice.DIRECTML,
-            kernel_mode=KernelMode.NATIVE_ONLY,
+            model_path, backend_choice=BackendChoice.TENSORRT,
+            kernel_mode=kernel_mode, progress=Progress(),
         )
+    assert not raw.models
+
+    raw.simulate_async_fail = False
+    session = mgr.load_model(
+        model_path, backend_choice=BackendChoice.TENSORRT,
+        kernel_mode=kernel_mode, progress=Progress(),
+    )
+    assert session.metadata.using_native_kernels is native
+    assert len(raw.load_calls) == 2
+    mgr.shutdown_all()
+
+
+@pytest.mark.parametrize("phase", ["load", "build", "model_info"])
+def test_model_failure_includes_callback_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    from api.node_context import Progress
+
+    model_path = write_onnx_file(tmp_path / "DiagnosticFailure.onnx")
+    lib, raw = make_fake_library(
+        native_supported_models=set(),
+        fail_first_load=phase == "load",
+        simulate_async_fail=phase == "build",
+    )
+    symbol = {
+        "load": "aji_img_load",
+        "build": "aji_img_model_state",
+        "model_info": "aji_img_model_info_get",
+    }[phase]
+    original = getattr(lib, symbol)
+    diagnostic = f"{phase}: compiler could not open required kernel source"
+
+    def fail_with_diagnostic(*args: object) -> object:
+        result = original(*args)
+        ctx = next(iter(raw.contexts.values()))
+        raw._emit_log(ctx, 0, diagnostic)
+        if phase == "model_info":
+            ctx.last_error = "model metadata unavailable"
+            return int(AjiStatus.ERR)
+        return result
+
+    monkeypatch.setattr(lib, symbol, fail_with_diagnostic)
+    mgr = RuntimeManager(library_loader=lambda _d: lib)
+    try:
+        with pytest.raises(AjiError) as exc:
+            mgr.load_model(
+                model_path, backend_choice=BackendChoice.TENSORRT,
+                progress=Progress(),
+            )
+        primary_error = {
+            "load": "transient load failure",
+            "build": "simulated trtexec build failure",
+            "model_info": "model metadata unavailable",
+        }[phase]
+        assert "DiagnosticFailure.onnx" in str(exc.value)
+        assert primary_error in str(exc.value)
+        assert diagnostic in str(exc.value)
+        assert not raw.models
+    finally:
+        mgr.shutdown_all()
+
+
+@pytest.mark.parametrize("backend", [BackendChoice.TENSORRT, BackendChoice.DIRECTML])
+def test_native_probe_uses_library_eligibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: BackendChoice,
+) -> None:
+    model_path = write_onnx_file(tmp_path / "Probe.onnx")
+    lib, raw = make_fake_library(
+        devices_by_backend={
+            int(AjiBackend.TENSORRT): [FakeDevice(1, "GPU", 8 << 30, 7, 5)],
+            int(AjiBackend.DIRECTML): [FakeDevice(1, "GPU", 8 << 30, 0, 0)],
+        },
+    )
+    monkeypatch.setattr(raw, "_can_run_native", lambda *_args: (True, "native CUDA"))
+    mgr = RuntimeManager(library_loader=lambda _d: lib)
+    assert mgr.probe_native_kernel(model_path, backend_choice=backend).supported is True
+    assert not raw.load_calls
+    mgr.shutdown_all()
 
 
 def test_cache_key_isolates_library_path_and_trtexec(tmp_path: Path) -> None:
@@ -403,6 +569,48 @@ def test_cancelled_single_flight_waiter_unblocks(tmp_path: Path) -> None:
     gate.set()
     t_owner.join(timeout=2.0)
     mgr.shutdown_all()
+
+
+def test_cancelled_different_key_load_does_not_wait_or_start_build(tmp_path: Path) -> None:
+    from api.node_context import Aborted, Progress
+
+    model_path = write_onnx_file(tmp_path / "ConcurrentBuild.onnx")
+    entered = threading.Event()
+    gate = threading.Event()
+    lib, raw = make_fake_library(
+        native_supported_models=set(), simulate_async_polls=1,
+        on_poll_enter=entered, poll_gate=gate,
+    )
+    mgr = RuntimeManager(library_loader=lambda _d: lib)
+
+    class CancelWhileWaiting(Progress):
+        def suspend(self) -> None:
+            raise Aborted()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner = pool.submit(
+            mgr.load_model, model_path, backend_choice=BackendChoice.TENSORRT,
+            tile_w=512, progress=Progress(),
+        )
+        try:
+            assert entered.wait(timeout=2.0)
+            waiter = pool.submit(
+                mgr.load_model, model_path, backend_choice=BackendChoice.TENSORRT,
+                tile_w=256, progress=CancelWhileWaiting(),
+            )
+            with pytest.raises(Aborted):
+                waiter.result(timeout=2.0)
+            assert len(raw.load_calls) == 1
+            assert not owner.done()
+        finally:
+            gate.set()
+        owner.result(timeout=2.0)
+
+    # The cancelled request must leave its cache key and the capture lock usable.
+    mgr.load_model(model_path, backend_choice=BackendChoice.TENSORRT, tile_w=256, progress=Progress())
+    assert len(raw.load_calls) == 2
+    mgr.shutdown_all()
+    assert not raw.models
 
 
 def test_concurrent_context_destroy_and_get_memory(tmp_path: Path) -> None:

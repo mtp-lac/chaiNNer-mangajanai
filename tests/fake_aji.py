@@ -109,6 +109,7 @@ class FakeAjiRaw:
         include_optional_symbols: bool = True,
         simulate_async_polls: int = 0,
         simulate_async_fail: bool = False,
+        simulate_native_build: bool = False,
         simulate_oom_on_upscale: bool = False,
         tile_count_for_progress: int = 4,
         load_delay_s: float = 0.0,
@@ -138,6 +139,7 @@ class FakeAjiRaw:
         self.out_channels = out_channels
         self.simulate_async_polls = simulate_async_polls
         self.simulate_async_fail = simulate_async_fail
+        self.simulate_native_build = simulate_native_build
         self.simulate_oom_on_upscale = simulate_oom_on_upscale
         self.tile_count_for_progress = tile_count_for_progress
         self.load_delay_s = load_delay_s
@@ -277,8 +279,11 @@ class FakeAjiRaw:
             return None
 
         if use_native:
-            self._emit_log(ctx, 2, f"native kernels: {stem} ({reason})")
-            state = int(AjiModelState.READY)
+            if async_build and self.simulate_native_build:
+                state = int(AjiModelState.BUILDING)
+            else:
+                self._emit_log(ctx, 2, f"native kernels: {stem} ({reason})")
+                state = int(AjiModelState.READY)
         else:
             if env_native and ctx.backend in (AjiBackend.TENSORRT, AjiBackend.TENSORRT_RTX):
                 self._emit_log(ctx, 2, f"native kernels not used for {stem}: {reason}; using TensorRT")
@@ -319,9 +324,18 @@ class FakeAjiRaw:
             if m.poll_count >= max(1, self.simulate_async_polls):
                 if self.simulate_async_fail:
                     m.state = int(AjiModelState.FAILED)
-                    self.contexts[m.ctx_id].last_error = "simulated trtexec build failure"
+                    self.contexts[m.ctx_id].last_error = (
+                        "simulated native kernel compilation failure"
+                        if m.native else "simulated trtexec build failure"
+                    )
                 else:
                     m.state = int(AjiModelState.READY)
+                    if m.native:
+                        stem = os.path.splitext(os.path.basename(m.onnx_path))[0]
+                        self._emit_log(
+                            self.contexts[m.ctx_id], 2,
+                            f"native kernels: {stem} (compiled native CUDA)",
+                        )
         return m.state
 
     def _aji_img_model_info_get(self, model_ptr: Any, info_ptr: Any) -> int:

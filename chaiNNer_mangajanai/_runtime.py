@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from ctypes import byref, c_char_p, c_void_p, create_string_buffer
 from dataclasses import dataclass, field
@@ -79,11 +79,11 @@ _TRTRTX_AUTO_CC: frozenset[tuple[int, int]] = frozenset(
     }
 )
 _TRT_MIN_CC = (7, 5)
-_NATIVE_CUDA_MIN_CC = (8, 0)
 _NATIVE_ARCH_CANDIDATES = frozenset({"HAT", "DAT", "FDAT", "ESRGAN", "SPAN", "Compact"})
 
 _NATIVE_USED_RE = re.compile(r"native kernels:\s*(.+?)\s*\((.+)\)\s*$")
 _NATIVE_NOT_USED_RE = re.compile(r"native kernels not used for [^:]+:\s*(.+)$")
+_BUILD_LOG_RE = re.compile(r"\(see (.+?\.build\.log)\)")
 
 
 def _default_max_cached_models() -> int:
@@ -391,12 +391,6 @@ def _aji_native_env(enabled: bool) -> Iterator[None]:
             _set_process_env("AJI_NATIVE", previous)
 
 
-def _align_tile_dim(value: int, *, multiple: int = 16) -> int:
-    clamped = max(64, min(4096, int(value)))
-    aligned = (clamped // multiple) * multiple
-    return max(64, aligned)
-
-
 def enumerate_devices(lib: AjiLibrary, backend: AjiBackend) -> list[DeviceInfo] | None:
     """Enumerate usable devices for ``backend``, or ``None`` if backend is unavailable."""
     count = lib.aji_img_enum_devices(int(backend), None, 0)
@@ -557,7 +551,9 @@ class AjiContextHandle:
         self._closing = False
         self._teardown_started = False
         self._teardown_done = False
+        self._capture_lock = threading.RLock()
         self._capture_buf: list[str] | None = None
+        self._capture_diagnostics: deque[str] | None = None
         self._models: weakref.WeakSet[MangaJaNaiSession] = weakref.WeakSet()
         self._ptr: c_void_p | None = None
 
@@ -574,10 +570,13 @@ class AjiContextHandle:
             log_opaque=None,
         )
         err_buf = create_string_buffer(1024)
-        ctx_ptr = lib.aji_img_create(byref(params), err_buf, len(err_buf))
-        if not ctx_ptr:
-            msg = err_buf.value.decode("utf-8", errors="replace").strip()
-            raise AjiError(msg or f"aji_img_create failed for {backend_choice.value}")
+        with self.capture_logs():
+            ctx_ptr = lib.aji_img_create(byref(params), err_buf, len(err_buf))
+            if not ctx_ptr:
+                msg = err_buf.value.decode("utf-8", errors="replace").strip()
+                raise AjiError(self.error_details(
+                    msg or f"aji_img_create failed for {backend_choice.value}"
+                ))
         self._ptr = c_void_p(ctx_ptr)
 
     def _on_log(self, _opaque: Any, level: int, raw_msg: bytes | None) -> None:
@@ -586,6 +585,8 @@ class AjiContextHandle:
             if self._capture_buf is not None:
                 self._capture_buf.append(msg)
             if level <= 1:
+                if self._capture_diagnostics is not None and msg.strip():
+                    self._capture_diagnostics.append(msg.strip())
                 _chainner_logger.warning("[libaji] %s", msg)
             elif level == 2:
                 _chainner_logger.info("[libaji] %s", msg)
@@ -622,22 +623,59 @@ class AjiContextHandle:
             raw = self.lib.aji_img_last_error(self._ptr)
         if not raw:
             return "unknown libaji error"
-        return raw.decode("utf-8", errors="replace")
+        return raw.decode("utf-8", errors="replace").strip() or "unknown libaji error"
+
+    def error_details(self, message: str | None = None) -> str:
+        """Keep callback and builder diagnostics with the failing operation's error."""
+        detail = message or self.last_error()
+        diagnostics: list[str] = []
+        for msg in list(self._capture_diagnostics or ()):
+            if msg not in detail and msg not in diagnostics:
+                diagnostics.append(msg)
+        if diagnostics:
+            detail += "\n\nlibaji diagnostics:\n" + "\n".join(diagnostics)
+        if self.cache_dir:
+            for match in _BUILD_LOG_RE.finditer(detail):
+                try:
+                    path = Path(match.group(1)).resolve()
+                    if not path.is_relative_to(Path(self.cache_dir).resolve()):
+                        continue
+                    with path.open("rb") as stream:
+                        size = stream.seek(0, os.SEEK_END)
+                        stream.seek(max(0, size - 8192))
+                        tail = stream.read(8192).decode("utf-8", errors="replace")
+                    tail = "\n".join(tail.splitlines()[-32:]).strip()
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                if tail:
+                    detail += "\n\nlibaji build log (tail):\n" + tail
+                break
+        return detail
 
     def register_model(self, model: MangaJaNaiSession) -> None:
         with self._cond:
             self._models.add(model)
 
     @contextmanager
-    def capture_logs(self) -> Iterator[list[str]]:
-        with self._cond:
+    def capture_logs(self, progress: Progress | None = None) -> Iterator[list[str]]:
+        while not self._capture_lock.acquire(timeout=0.05):
+            if progress is not None:
+                progress.suspend()
+        try:
+            if progress is not None:
+                progress.check_aborted()
             buf: list[str] = []
             prev = self._capture_buf
+            prev_diagnostics = self._capture_diagnostics
             self._capture_buf = buf
+            self._capture_diagnostics = deque(maxlen=16)
             try:
                 yield buf
             finally:
                 self._capture_buf = prev
+                self._capture_diagnostics = prev_diagnostics
+        finally:
+            self._capture_lock.release()
 
     def get_memory(self, model_ptr: c_void_p | None = None) -> MemoryInfo | None:
         if not self.lib.has_memory_get or self.lib.aji_img_memory_get is None:
@@ -835,7 +873,7 @@ class MangaJaNaiSession:
 
         progress_cb = AJI_PROGRESS_FN(_on_progress)
 
-        with self._borrow_ptr() as model_ptr:
+        with self._borrow_ptr() as model_ptr, self._ctx.capture_logs(progress):
             rc = self._ctx.lib.aji_img_upscale(
                 model_ptr,
                 byref(in_buf),
@@ -843,7 +881,11 @@ class MangaJaNaiSession:
                 progress_cb,
                 None,
             )
-            err_msg = self._ctx.last_error() if rc != AjiStatus.OK else ""
+            err_msg = (
+                self._ctx.error_details()
+                if rc not in (AjiStatus.OK, AjiStatus.CANCELLED)
+                else ""
+            )
 
         if cb_exc[0] is not None:
             raise cb_exc[0]
@@ -1091,33 +1133,6 @@ class RuntimeManager:
             onnx_meta.precision,
         )
 
-        if ctx.aji_backend == AjiBackend.DIRECTML:
-            return NativeProbeResult(
-                supported=False,
-                reason="DirectML does not have MangaJaNai native custom kernels; use TensorRT or TensorRT-RTX on SM 8.0+.",
-                backend=ctx.backend_choice,
-                device=ctx.device,
-                precision=onnx_meta.precision,
-                hint=hint,
-                memory=None,
-            )
-
-        if ctx.aji_backend in (AjiBackend.TENSORRT, AjiBackend.TENSORRT_RTX):
-            cc = ctx.device.compute_capability
-            if cc is not None and cc < _NATIVE_CUDA_MIN_CC:
-                return NativeProbeResult(
-                    supported=False,
-                    reason=(
-                        f"{ctx.device.name} (SM {cc[0]}.{cc[1]}) is below SM 8.0; "
-                        "native custom CUDA kernels require Ampere (RTX 30 series) or newer."
-                    ),
-                    backend=ctx.backend_choice,
-                    device=ctx.device,
-                    precision=onnx_meta.precision,
-                    hint=hint,
-                    memory=None,
-                )
-
         if not ctx.lib.has_native_probe or ctx.lib.aji_img_native_probe is None:
             return NativeProbeResult(
                 supported=False,
@@ -1132,8 +1147,8 @@ class RuntimeManager:
                 memory=None,
             )
 
-        eff_w = _align_tile_dim(tile_w)
-        eff_h = _align_tile_dim(tile_h)
+        eff_w = max(64, int(tile_w))
+        eff_h = max(64, int(tile_h))
         mp = AjiImgModelParams(
             onnx_path=str(path).encode("utf-8"),
             tile_w=eff_w,
@@ -1142,9 +1157,10 @@ class RuntimeManager:
             flags=int(AjiLoadFlags.NONE),
         )
         mem = AjiImgMemory()
-        with ctx.borrow_ctx() as ctx_ptr:
+        with ctx.borrow_ctx() as ctx_ptr, ctx.capture_logs():
             with _aji_native_env(True):
                 rc = ctx.lib.aji_img_native_probe(ctx_ptr, byref(mp), byref(mem))
+                reason = ctx.error_details() if rc != AjiStatus.OK else ""
 
         if rc == AjiStatus.OK:
             return NativeProbeResult(
@@ -1159,7 +1175,7 @@ class RuntimeManager:
 
         return NativeProbeResult(
             supported=False,
-            reason=ctx.last_error(),
+            reason=reason,
             backend=ctx.backend_choice,
             device=ctx.device,
             precision=onnx_meta.precision,
@@ -1223,56 +1239,12 @@ class RuntimeManager:
         def _resolve_axis(fixed_dim: int | None, requested_dim: int) -> int:
             if fixed_dim is not None:
                 return fixed_dim
-            if kernel_mode in (KernelMode.AUTO, KernelMode.NATIVE_ONLY) or even_tiles:
-                aligned = _align_tile_dim(requested_dim)
-                if aligned != requested_dim:
-                    _chainner_logger.info(
-                        "Aligned tile dimension from %d to %d (multiple of 16 required for native/even-tile kernels).",
-                        requested_dim,
-                        aligned,
-                    )
-                return aligned
             return max(64, int(requested_dim))
 
         req_w = _resolve_axis(onnx_meta.fixed_width, tile_w)
         req_h = _resolve_axis(onnx_meta.fixed_height, tile_h)
 
         req_overlap = max(0, int(overlap))
-
-        if kernel_mode == KernelMode.NATIVE_ONLY:
-            if ctx.aji_backend == AjiBackend.DIRECTML:
-                raise AjiNativeKernelError(
-                    "Kernel Mode is 'Native Kernels Only', which is not supported on DirectML. "
-                    "Select TensorRT, TensorRT-RTX, or Auto backend."
-                )
-            if ctx.aji_backend in (AjiBackend.TENSORRT, AjiBackend.TENSORRT_RTX):
-                cc = ctx.device.compute_capability
-                if cc is not None and cc < _NATIVE_CUDA_MIN_CC:
-                    raise AjiNativeKernelError(
-                        f"Kernel Mode is 'Native Kernels Only', but {ctx.device.name} "
-                        f"(SM {cc[0]}.{cc[1]}) is older than SM 8.0."
-                    )
-                if not onnx_meta.is_dynamic_spatial:
-                    raise AjiNativeKernelError(
-                        f"Kernel Mode is 'Native Kernels Only', but '{path.name}' has a fixed "
-                        f"spatial shape ({req_w}x{req_h}); native kernels require dynamic spatial shapes."
-                    )
-                if ctx.lib.has_native_probe and ctx.lib.aji_img_native_probe is not None:
-                    probe = self.probe_native_kernel(
-                        path,
-                        backend_choice=ctx.backend_choice,
-                        gpu_index=gpu_index,
-                        tile_w=req_w,
-                        tile_h=req_h,
-                        overlap=req_overlap,
-                        libaji_dir=libaji_dir,
-                        cache_dir=cache_dir,
-                        trtexec=trtexec,
-                    )
-                    if not probe.supported:
-                        raise AjiNativeKernelError(
-                            f"Native custom kernels cannot run '{path.name}': {probe.reason}"
-                        )
 
         cache_key = (
             ctx.cache_key,
@@ -1311,7 +1283,6 @@ class RuntimeManager:
             use_async = (
                 progress is not None
                 and ctx.aji_backend in (AjiBackend.TENSORRT, AjiBackend.TENSORRT_RTX)
-                and kernel_mode != KernelMode.NATIVE_ONLY
             )
             if use_async:
                 flags |= AjiLoadFlags.ASYNC_BUILD
@@ -1326,13 +1297,15 @@ class RuntimeManager:
 
             native_enabled = kernel_mode != KernelMode.TRT_ENGINE_ONLY
 
-            with ctx.borrow_ctx() as ctx_ptr:
-                with ctx.capture_logs() as logs:
-                    with _aji_native_env(native_enabled):
-                        raw_m = ctx.lib.aji_img_load(ctx_ptr, byref(mp))
+            # libaji owns kernel selection and compilation; a diagnostic probe must not gate loading.
+            with ctx.borrow_ctx() as ctx_ptr, ctx.capture_logs(progress) as logs:
+                with _aji_native_env(native_enabled):
+                    if progress is not None:
+                        progress.check_aborted()
+                    raw_m = ctx.lib.aji_img_load(ctx_ptr, byref(mp))
 
                 if not raw_m:
-                    raise AjiError(f"Failed to load '{path.name}': {ctx.last_error()}")
+                    raise AjiError(f"Failed to load '{path.name}': {ctx.error_details()}")
 
                 m_ptr = c_void_p(raw_m)
 
@@ -1342,18 +1315,17 @@ class RuntimeManager:
                             f"ONNX model '{path.name}' changed on disk while loading; please retry."
                         )
 
-                    if use_async:
-                        while True:
-                            state = ctx.lib.aji_img_model_state(m_ptr)
-                            if state == AjiModelState.READY:
-                                break
-                            if state == AjiModelState.FAILED:
-                                raise AjiError(
-                                    f"Engine build failed for '{path.name}': {ctx.last_error()}"
-                                )
-                            if progress is not None:
-                                progress.suspend()
-                            time.sleep(0.1)
+                    while True:
+                        state = ctx.lib.aji_img_model_state(m_ptr)
+                        if state == AjiModelState.READY:
+                            break
+                        if state == AjiModelState.FAILED:
+                            raise AjiError(
+                                f"Model build failed for '{path.name}': {ctx.error_details()}"
+                            )
+                        if progress is not None:
+                            progress.suspend()
+                        time.sleep(0.1)
 
                     if progress is not None:
                         progress.check_aborted()
@@ -1361,7 +1333,7 @@ class RuntimeManager:
                     info = AjiImgModelInfo()
                     if ctx.lib.aji_img_model_info_get(m_ptr, byref(info)) != AjiStatus.OK:
                         raise AjiError(
-                            f"Failed to read model info for '{path.name}': {ctx.last_error()}"
+                            f"Failed to read model info for '{path.name}': {ctx.error_details()}"
                         )
 
                     mem = ctx.get_memory(m_ptr)
@@ -1383,7 +1355,7 @@ class RuntimeManager:
                         using_native = False
 
                     if kernel_mode == KernelMode.NATIVE_ONLY and not using_native:
-                        detail = fallback_reason or ctx.last_error()
+                        detail = ctx.error_details(fallback_reason)
                         raise AjiNativeKernelError(
                             f"Native custom kernels were not activated for '{path.name}': {detail}"
                         )
